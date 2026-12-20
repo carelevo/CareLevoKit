@@ -3,6 +3,7 @@ import Foundation
 
 public enum CareLevoConnectError: LocalizedError, Equatable {
     case bluetoothUnavailable(CBManagerState)
+    case failedToConnectToDevice
 
     public var errorDescription: String? {
         switch self {
@@ -11,6 +12,8 @@ public enum CareLevoConnectError: LocalizedError, Equatable {
                 format: String(localized: "Bluetooth unavailable (state %lld)", comment: "connect error"),
                 state.rawValue
             )
+        case .failedToConnectToDevice:
+            return String(localized: "Failed to connect to the patch", comment: "connect error")
         }
     }
 }
