@@ -6,11 +6,14 @@ class BluetoothManager: NSObject {
     let managerQueue = DispatchQueue(label: "org.nightscout.CareLevoKit.bluetoothManagerQueue", qos: .userInitiated)
 
     private(set) var peripheral: CBPeripheral?
+    private(set) var peripheralManager: PeripheralManager?
     private var scanHandler: ((CareLevoDiscoveredPatch) -> Void)?
     private var connectCompletion: ((CareLevoConnectError?) -> Void)?
 
     var isScanning: Bool { manager.isScanning }
-    var isConnected: Bool { peripheral?.state == .connected }
+    var isConnected: Bool {
+        peripheral?.state == .connected && peripheralManager?.isReady == true
+    }
 
     override init() {
         super.init()
@@ -66,11 +69,20 @@ class BluetoothManager: NSObject {
             if let current = self.peripheral, current.identifier != target.identifier, current.state != .disconnected {
                 self.manager.cancelPeripheralConnection(current)
             }
+            if self.peripheral?.identifier != target.identifier {
+                self.peripheralManager?.cleanup()
+                self.peripheralManager = nil
+            }
             self.peripheral = target
             self.connectCompletion = completion
 
-            if target.state == .connected {
+            if self.isConnected {
                 self.finishConnect(nil)
+                return
+            }
+            if target.state == .connected {
+                // iOS 는 연결돼 있지만 GATT 준비가 안 된 경우
+                self.setUpGatt(target)
                 return
             }
             self.manager.connect(target, options: [CBConnectPeripheralOptionNotifyOnDisconnectionKey: true])
@@ -82,6 +94,14 @@ class BluetoothManager: NSObject {
             if let peripheral = self.peripheral, peripheral.state != .disconnected {
                 self.manager.cancelPeripheralConnection(peripheral)
             }
+        }
+    }
+
+    /// managerQueue 에서만 호출
+    private func setUpGatt(_ peripheral: CBPeripheral) {
+        peripheralManager?.cleanup()
+        peripheralManager = PeripheralManager(peripheral: peripheral) { [weak self] error in
+            self?.finishConnect(error)
         }
     }
 
@@ -120,7 +140,7 @@ extension BluetoothManager: CBCentralManagerDelegate {
             central.cancelPeripheralConnection(peripheral)
             return
         }
-        finishConnect(nil)
+        setUpGatt(peripheral)
     }
 
     func centralManager(_: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error _: Error?) {
@@ -130,6 +150,8 @@ extension BluetoothManager: CBCentralManagerDelegate {
 
     func centralManager(_: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error _: Error?) {
         guard peripheral.identifier == self.peripheral?.identifier else { return }
+        peripheralManager?.cleanup()
+        peripheralManager = nil
         finishConnect(.failedToConnectToDevice)
     }
 }

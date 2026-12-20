@@ -4,6 +4,9 @@ import Foundation
 public enum CareLevoConnectError: LocalizedError, Equatable {
     case bluetoothUnavailable(CBManagerState)
     case failedToConnectToDevice
+    case failedToDiscoverServices(String)
+    case failedToDiscoverCharacteristics(String)
+    case failedToEnableNotify(String)
 
     public var errorDescription: String? {
         switch self {
@@ -14,6 +17,10 @@ public enum CareLevoConnectError: LocalizedError, Equatable {
             )
         case .failedToConnectToDevice:
             return String(localized: "Failed to connect to the patch", comment: "connect error")
+        case let .failedToDiscoverServices(reason),
+             let .failedToDiscoverCharacteristics(reason),
+             let .failedToEnableNotify(reason):
+            return reason
         }
     }
 }
