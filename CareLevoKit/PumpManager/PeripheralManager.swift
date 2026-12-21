@@ -1,11 +1,19 @@
 import CoreBluetooth
 import Foundation
 
+protocol PeripheralManagerDelegate: AnyObject {
+    /// 요청과 매칭되지 않은 메시지 (자동 보고, 알람, 늦은 응답)
+    func peripheralManager(_ manager: PeripheralManager, didReceive message: CareLevoInboundMessage)
+}
+
 /// 패치 GATT 통신. write 는 응답이 올 때까지 블록하므로 CB 큐/메인에서 호출 금지
 class PeripheralManager: NSObject {
     private let log = CareLevoLogger(category: "PeripheralManager")
+    // 델리게이트가 다시 write 해도 데드락 안 나게 CB 큐와 분리
+    private let deliveryQueue = DispatchQueue(label: "org.nightscout.CareLevoKit.peripheral-delivery", qos: .userInitiated)
 
     let peripheral: CBPeripheral
+    weak var delegate: PeripheralManagerDelegate?
     private var setupCompletion: ((CareLevoConnectError?) -> Void)?
 
     private(set) var writeCharacteristic: CBCharacteristic?
@@ -16,6 +24,10 @@ class PeripheralManager: NSObject {
     private let commandLock = NSLock()
     private let stateLock = NSLock()
     private var expectation: Expectation?
+    // wait(for:since:) 가 대기 등록 전에 온 메시지를 찾을 때 사용
+    private var recentInbound: [(date: Date, message: CareLevoInboundMessage)] = []
+    private(set) var lastMatchedAt: Date = .distantPast
+    private(set) var firstBondingReceived = false
 
     private final class Expectation {
         let opcodes: Set<UInt8>
@@ -70,15 +82,69 @@ class PeripheralManager: NSObject {
         log.debug("[TX] \(request.data.spacedHexString())")
         peripheral.writeValue(request.data, for: characteristic, type: writeType)
 
+        return awaitResult(pending, timeout: timeout, requestSent: true, name: "\(request.opcode)")
+    }
+
+    /// 응답 없는 송신 (ACK 류)
+    @discardableResult func send(_ request: CareLevoRequest) -> CareLevoWriteError? {
+        guard peripheral.state == .connected, isReady else { return .notConnected }
+        guard let characteristic = writeCharacteristic else { return .noWriteCharacteristic }
+        log.debug("[TX] \(request.data.spacedHexString()) (no wait)")
+        peripheral.writeValue(request.data, for: characteristic, type: writeType)
+        return nil
+    }
+
+    /// 요청 없이 수신 대기. since 이후 이미 온 메시지가 있으면 바로 반환
+    func wait(
+        for opcodes: Set<CareLevoOpcode>,
+        since: Date? = nil,
+        timeout: TimeInterval
+    ) -> Result<CareLevoInboundMessage, CareLevoWriteError> {
+        commandLock.lock()
+        defer { commandLock.unlock() }
+
+        let raw = Set(opcodes.map(\.rawValue))
+        let threshold = since ?? lastMatchedAt
+
+        stateLock.lock()
+        if let index = recentInbound.firstIndex(where: { $0.date > threshold && raw.contains($0.message.opcode) }) {
+            let entry = recentInbound.remove(at: index)
+            lastMatchedAt = entry.date
+            stateLock.unlock()
+            return .success(entry.message)
+        }
+        let pending = Expectation(opcodes: raw)
+        expectation = pending
+        stateLock.unlock()
+
+        return awaitResult(pending, timeout: timeout, requestSent: false, name: "wait \(opcodes)")
+    }
+
+    func waitForFirstBonding(timeout: TimeInterval) -> Bool {
+        if firstBondingReceived { return true }
+        if case .success = wait(for: [.firstBonding], since: .distantPast, timeout: timeout) { return true }
+        return firstBondingReceived
+    }
+
+    /// 요청을 이미 보낸 뒤 끊기면 패치가 받았을 수도 있으므로 notConnected 가 아니라 timeout
+    private func awaitResult(
+        _ pending: Expectation,
+        timeout: TimeInterval,
+        requestSent: Bool,
+        name: String
+    ) -> Result<CareLevoInboundMessage, CareLevoWriteError> {
         _ = pending.group.wait(timeout: .now() + timeout)
 
         stateLock.lock()
         let result = pending.result
         if expectation === pending { expectation = nil }
+        let ready = isReady
         stateLock.unlock()
 
         guard let message = result else {
-            log.warning("응답 시간 초과: \(request.opcode)")
+            let linkUp = ready && peripheral.state == .connected
+            guard requestSent || linkUp else { return .failure(.notConnected) }
+            log.warning("응답 시간 초과: \(name) (링크 \(linkUp ? "유지" : "끊김"))")
             return .failure(.timeout)
         }
         return .success(message)
@@ -166,16 +232,27 @@ extension PeripheralManager: CBPeripheralDelegate {
         log.debug("[RX] \(data.spacedHexString())")
 
         guard let message = CareLevoInboundMessage.parse(data) else { return }
+        if case .firstBonding = message { firstBondingReceived = true }
+        let now = Date()
 
+        // 대기 중인 요청과 매칭되면 호출자에게만 전달
         stateLock.lock()
         if let pending = expectation, pending.result == nil, pending.opcodes.contains(message.opcode) {
             pending.result = message
             expectation = nil
+            lastMatchedAt = now
             stateLock.unlock()
             pending.group.leave()
             return
         }
+        recentInbound.append((date: now, message: message))
+        if recentInbound.count > 16 { recentInbound.removeFirst(recentInbound.count - 16) }
         stateLock.unlock()
+
+        deliveryQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.delegate?.peripheralManager(self, didReceive: message)
+        }
     }
 
     func peripheral(_: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {

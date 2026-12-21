@@ -2,6 +2,9 @@ import CoreBluetooth
 import Foundation
 
 class BluetoothManager: NSObject {
+    weak var messageDelegate: PeripheralManagerDelegate?
+
+    private let log = CareLevoLogger(category: "BluetoothManager")
     private(set) var manager: CBCentralManager!
     let managerQueue = DispatchQueue(label: "org.nightscout.CareLevoKit.bluetoothManagerQueue", qos: .userInitiated)
 
@@ -46,6 +49,7 @@ class BluetoothManager: NSObject {
                     discoveredAt: Date()
                 ))
             }
+            self.log.info("스캔 시작")
         }
         return nil
     }
@@ -85,6 +89,7 @@ class BluetoothManager: NSObject {
                 self.setUpGatt(target)
                 return
             }
+            self.log.info("연결 시도: \(target.name ?? "?") \(target.identifier)")
             self.manager.connect(target, options: [CBConnectPeripheralOptionNotifyOnDisconnectionKey: true])
         }
     }
@@ -100,9 +105,12 @@ class BluetoothManager: NSObject {
     /// managerQueue 에서만 호출
     private func setUpGatt(_ peripheral: CBPeripheral) {
         peripheralManager?.cleanup()
-        peripheralManager = PeripheralManager(peripheral: peripheral) { [weak self] error in
+        let manager = PeripheralManager(peripheral: peripheral) { [weak self] error in
+            if let error = error { self?.log.error("GATT 준비 실패: \(error)") }
             self?.finishConnect(error)
         }
+        manager.delegate = messageDelegate
+        peripheralManager = manager
     }
 
     /// managerQueue 에서만 호출
@@ -111,12 +119,38 @@ class BluetoothManager: NSObject {
         connectCompletion = nil
         DispatchQueue.global(qos: .userInitiated).async { completion(error) }
     }
+
+    // MARK: 명령 위임
+
+    func write(
+        _ request: CareLevoRequest,
+        expecting opcodes: Set<CareLevoOpcode>,
+        timeout: TimeInterval = 10
+    ) -> Result<CareLevoInboundMessage, CareLevoWriteError> {
+        guard let peripheralManager else { return .failure(.notConnected) }
+        return peripheralManager.write(request, expecting: opcodes, timeout: timeout)
+    }
+
+    @discardableResult func send(_ request: CareLevoRequest) -> CareLevoWriteError? {
+        guard let peripheralManager else { return .notConnected }
+        return peripheralManager.send(request)
+    }
+
+    func wait(
+        for opcodes: Set<CareLevoOpcode>,
+        since: Date? = nil,
+        timeout: TimeInterval
+    ) -> Result<CareLevoInboundMessage, CareLevoWriteError> {
+        guard let peripheralManager else { return .failure(.notConnected) }
+        return peripheralManager.wait(for: opcodes, since: since, timeout: timeout)
+    }
 }
 
 // MARK: - CBCentralManagerDelegate
 
 extension BluetoothManager: CBCentralManagerDelegate {
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        log.info("central 상태: \(central.state.rawValue)")
         if central.state != .poweredOn {
             stopScanOnQueue()
             finishConnect(.bluetoothUnavailable(central.state))
@@ -140,16 +174,19 @@ extension BluetoothManager: CBCentralManagerDelegate {
             central.cancelPeripheralConnection(peripheral)
             return
         }
+        log.info("연결됨: \(peripheral.name ?? "?")")
         setUpGatt(peripheral)
     }
 
-    func centralManager(_: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error _: Error?) {
+    func centralManager(_: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
         guard peripheral.identifier == self.peripheral?.identifier else { return }
+        log.error("연결 실패: \(error?.localizedDescription ?? "-")")
         finishConnect(.failedToConnectToDevice)
     }
 
-    func centralManager(_: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error _: Error?) {
+    func centralManager(_: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         guard peripheral.identifier == self.peripheral?.identifier else { return }
+        log.info("연결 끊김: \(error?.localizedDescription ?? "-")")
         peripheralManager?.cleanup()
         peripheralManager = nil
         finishConnect(.failedToConnectToDevice)
