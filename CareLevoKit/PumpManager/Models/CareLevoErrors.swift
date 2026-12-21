@@ -25,6 +25,23 @@ public enum CareLevoConnectError: LocalizedError, Equatable {
     }
 }
 
+public enum CareLevoWriteError: LocalizedError, Equatable {
+    case notConnected
+    case noWriteCharacteristic
+    case timeout
+
+    public var errorDescription: String? {
+        switch self {
+        case .notConnected:
+            return String(localized: "Patch is not connected", comment: "write error")
+        case .noWriteCharacteristic:
+            return String(localized: "Patch is not ready for commands", comment: "write error")
+        case .timeout:
+            return String(localized: "The patch did not answer in time", comment: "write error")
+        }
+    }
+}
+
 public struct CareLevoDiscoveredPatch: Equatable {
     public let peripheral: CBPeripheral
     public let name: String
